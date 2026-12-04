@@ -21,7 +21,7 @@ The module instance and bound `gpio_a` and `gpio_b` references must outlive the 
 | 角度换算 / Angle conversion | `angle_rad = count * (2 * pi / counts_per_rev)`（`double` 精度）/ `double`-precision cumulative radians |
 | 角速度换算 / Speed conversion | `speed_rad_s = delta_count * (2 * pi / counts_per_rev) / dt_s`，采用微秒时间基实际间隔 `dt_s` / Exact microsecond `dt_s` differentiation |
 | 32 位回绕保护 / 32-bit wraparound | 计数差值按无符号模减再映射回有符号范围，跨越 `INT32_MAX`/`INT32_MIN` 不跳变 / Unsigned modular delta remapped to signed range across `INT32_MAX`/`INT32_MIN` |
-| 并发清零 / Lock-free `Reset()` | 原子清零计数并通过 `reset_epoch_` 通知采样线程重置差分基准，避免速度尖峰 / Atomically zeroes count and advances `reset_epoch_` so the next sample skips differentiation without a speed spike |
+| 并发清零 / Lock-free `Reset()` | 原子清零计数，并通过活跃计数与版本号（`active_resets_` / `reset_epoch_`）协同采样线程跳过跨清零差分，避免速度尖峰 / Atomically zeroes count and coordinates with the sampler via `active_resets_` and `reset_epoch_` so concurrent resets never produce speed spikes |
 
 `counts_per_rev` 为**输出轴**每转对应的四倍频总计数：若编码器单圈线数为 `PPR`、减速比为 `R`，则 `counts_per_rev = PPR * R * 4`（例如 11 线编码器 + 1:23.86 减速箱约对应 `1050.0F`）。
 
@@ -64,14 +64,14 @@ Encoder(LibXR::GPIO& gpio_a, LibXR::GPIO& gpio_b,
 
 构造函数会：
 
-- 校验参数并创建 `param.topic_name` 指定的 `LibXR::Topic`。
-- 将 `gpio_a`、`gpio_b` 配置为 `FALL_RISING_INTERRUPT` 与 `param.gpio_pull`，注册中断回调，读取初始相位并使能中断（任一步骤失败触发 `REQUIRE`）。
+- 通过 `REQUIRE` 校验参数有效性与 `param.topic_name` 唯一性（若同名 Topic 已存在或参数非法则进入致命错误），随后创建 `LibXR::Topic`。
+- 将 `gpio_a`、`gpio_b` 配置为 `FALL_RISING_INTERRUPT` 与 `param.gpio_pull`，先禁用两路中断，采样初始 AB 相位并注册中断回调，最后使能两路中断（任一步骤失败触发 `REQUIRE`）。
 - 创建以 `param.topic_name` 命名的周期采样线程。
 
 The constructor:
 
-- Validates parameters and creates the `LibXR::Topic` named by `param.topic_name`.
-- Configures `gpio_a` and `gpio_b` with `FALL_RISING_INTERRUPT` and `param.gpio_pull`, registers edge callbacks, samples the initial AB phase, and enables both interrupts (any failure triggers `REQUIRE`).
+- Validates parameters and `param.topic_name` uniqueness with `REQUIRE` (entering the fatal error handler on invalid arguments or duplicate topic names), then creates the `LibXR::Topic`.
+- Configures `gpio_a` and `gpio_b` with `FALL_RISING_INTERRUPT` and `param.gpio_pull`, disables both interrupts, samples the initial AB phase, registers edge callbacks, and enables both interrupts (any failure triggers `REQUIRE`).
 - Starts the periodic sampling thread named `param.topic_name`.
 
 ---
@@ -106,7 +106,7 @@ Runtime methods:
 
 - `DataTopic()`：返回发布的 `LibXR::Topic&` 引用 / Returns the published `LibXR::Topic&`.
 - `GetCount()`：原子读取当前累计有符号计数，可在任意线程或中断中调用 / Atomically reads the current signed count; safe from any thread or ISR.
-- `Reset()`：清零累计计数并通知采样线程重置速度差分基准 / Zeroes the cumulative count and resets the sampler's speed-differentiation baseline without locking.
+- `Reset()`：无锁清零累计计数并通知采样线程重置速度差分基准，可在任意线程或中断上下文并发调用，不重置 `sequence` / Lock-free reset of the cumulative count and speed-differentiation baseline; safe to call concurrently from any thread or ISR without resetting `sequence`.
 
 静态纯函数可脱离硬件直接用于算法校验与单元测试：
 
@@ -202,17 +202,17 @@ static Encoder encoder_0(
 ## 7. 依赖与硬件要求 / Dependencies and Hardware Requirements
 
 - **XRobot 模块依赖**：无（`depends: []`）。
-- **LibXR 服务依赖**：BSP 必须先初始化 `LibXR::Timebase` 与线程平台（`LibXR::PlatformInit()`），并通过 `XR_REGISTER` 注册两路 `LibXR::GPIO`（例如 `XR_REGISTER(encoder_a, LibXR::GPIO)` 与 `XR_REGISTER(encoder_b, LibXR::GPIO)`）。
-- **外部中断线约束**：在 STM32 等按引脚编号复用 EXTI 线的 MCU 上，避免将两个不同端口的同号引脚（如 `PA0` 与 `PB0`）同时用作外部中断输入，并确保对应 EXTI 中断已在 NVIC 中使能。
-- **信号完整性与频率上限**：GPIO 软件中断解码适用于中低速电机编码器；高速编码器或长线缆场景请确认边缘中断频率未造成 CPU 过载，必要时增加硬件 RC 滤波或改用硬件定时器的正交编码器模式。
-- **生命期与多实例约束**：模块实例不可拷贝/移动，须具有静态生命期；每个实例必须配置唯一的 `topic_name`（同时用作 FreeRTOS 线程名，建议长度简洁以适配 `configMAX_TASK_NAME_LEN`）。
+- **LibXR 平台与服务依赖**：要求支持多线程的后端（FreeRTOS / ThreadX / Linux），不支持裸机后端（`LIBXR_SYSTEM=None`，其 `Thread::Create()` 会同步阻塞且不返回）。BSP 须先初始化 `LibXR::Timebase` 与线程平台（`LibXR::PlatformInit()`），并通过 `XR_REGISTER` 注册两路 `LibXR::GPIO`（例如 `XR_REGISTER(encoder_a, LibXR::GPIO)` 与 `XR_REGISTER(encoder_b, LibXR::GPIO)`）。
+- **外部中断线与优先级约束**：在 STM32 等按引脚编号复用 EXTI 线的 MCU 上，避免将两个不同端口的同号引脚（如 `PA0` 与 `PB0`）同时用作外部中断输入；两路 EXTI 须已在 NVIC 中使能且配置相同的抢占优先级（不得互相抢占），以确保四倍频相位状态转移有序。
+- **信号完整性与频率上限**：GPIO 软件中断解码适用于中低速电机编码器；高速编码器或长线缆场景需核对边缘中断频率是否造成 CPU 过载，必要时增加硬件 RC 滤波或改用硬件定时器的正交编码器模式。
+- **生命期与多实例约束**：模块实例不可拷贝/移动，须具有静态生命期；每个实例须配置唯一的 `topic_name`（重复名称会在构造期触发 `REQUIRE`；该名称同时用作 FreeRTOS 线程名，建议长度简洁以适配 `configMAX_TASK_NAME_LEN`）。
 
 - **XRobot module dependencies**: None (`depends: []`).
-- **LibXR runtime dependencies**: The BSP must initialize `LibXR::Timebase` and threading (`LibXR::PlatformInit()`) first, and register two `LibXR::GPIO` objects with `XR_REGISTER`.
-- **EXTI line constraints**: On MCUs whose EXTI lines are shared by pin index (such as STM32), avoid assigning two pins with the same pin number (e.g., `PA0` and `PB0`) to external interrupts simultaneously, and ensure the EXTI IRQs are enabled in the NVIC.
-- **Signal integrity and edge rate**: Software GPIO-interrupt decoding targets low-to-medium edge rates; for high-speed encoders or long harnesses, verify interrupt load and add RC filtering or prefer hardware timer encoder mode when needed.
-- **Lifetime and multi-instance**: The module is non-copyable/non-movable and must have static lifetime. Each instance must use a unique `topic_name` (also passed as the thread name, so keep it short for `configMAX_TASK_NAME_LEN`).
+- **LibXR platform and runtime dependencies**: Requires a multi-threaded backend (FreeRTOS / ThreadX / Linux); bare-metal (`LIBXR_SYSTEM=None`) is unsupported because `Thread::Create()` runs synchronously and never returns. The BSP must initialize `LibXR::Timebase` and threading (`LibXR::PlatformInit()`) first, and register two `LibXR::GPIO` objects with `XR_REGISTER`.
+- **EXTI line and priority constraints**: On MCUs whose EXTI lines are shared by pin index (such as STM32), pins with the same pin number across ports (e.g., `PA0` and `PB0`) cannot both use external interrupts simultaneously. Both EXTI IRQs must be enabled in the NVIC with the same preemption priority (must not preempt each other) so 4x phase transitions stay ordered.
+- **Signal integrity and edge rate**: Software GPIO-interrupt decoding targets low-to-medium edge rates; high-speed encoders or long harnesses require verifying interrupt load and adding RC filtering or switching to hardware timer encoder mode when needed.
+- **Lifetime and multi-instance**: The module is non-copyable/non-movable and must have static lifetime. Each instance must use a unique `topic_name` (duplicates trigger `REQUIRE` during construction; the name is also passed as the thread name, so keep it within `configMAX_TASK_NAME_LEN`).
 
-如果计数始终为零或方向/速度异常，请依次检查：编码器供电与共地、A/B 相电平是否需要上拉（`gpio_pull`）、STM32 EXTI 中断是否使能且无同号引脚冲突、方向反转是否需设置 `invert_direction: true`，以及 `counts_per_rev` 是否按 `PPR * 减速比 * 4` 准确设置。
+计数始终为零或方向/速度异常时的常见排查项：编码器供电与共地、A/B 相电平是否需要上拉（`gpio_pull`）、STM32 EXTI 中断使能状态/同号引脚冲突/抢占优先级一致性、`invert_direction` 符号配置，以及 `counts_per_rev` 是否按 `PPR * 减速比 * 4` 准确设置。
 
-If counts stay zero or direction/speed readings look wrong, check in this order: encoder power and common ground, pull-up requirement (`gpio_pull`), EXTI IRQ enable and pin-number conflicts, `invert_direction` sign, and whether `counts_per_rev` matches `PPR * gear_ratio * 4`.
+Common diagnostic checks when counts stay zero or direction/speed readings look wrong: encoder power and common ground, pull-up requirement (`gpio_pull`), EXTI IRQ enable/pin-number conflicts/preemption priority parity, `invert_direction` sign, and whether `counts_per_rev` matches `PPR * gear_ratio * 4`.
