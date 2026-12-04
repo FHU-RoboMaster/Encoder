@@ -52,7 +52,7 @@ The first sample after startup or `Reset()` has no previous baseline and reports
 
 ```yaml
 modules:
-  - module: xiaoshuaijie/ENCODER
+  - module: FHU-RoboMaster/Encoder
     id: encoder_0
     args:
       - gpio_a: encoder_a
