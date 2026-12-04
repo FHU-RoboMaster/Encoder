@@ -10,11 +10,11 @@ depends: []
 #include <atomic>
 #include <bit>
 #include <cmath>
-#include <cstddef>
 #include <cstdint>
 #include <limits>
 
 #include "gpio.hpp"
+#include "libxr.hpp"
 #include "libxr_assert.hpp"
 #include "libxr_def.hpp"
 #include "message.hpp"
@@ -28,10 +28,16 @@ depends: []
  *        dual-GPIO edge interrupts and publishes angle and angular speed on a
  *        Topic from a dedicated sampling thread.
  * @note 实例以及传入的 `gpio_a`、`gpio_b` 必须在采样线程和中断运行期间保持有效，
- *       且两路 GPIO 中断回调由本实例独占。
+ *       且两路 GPIO 中断回调由本实例独占；两路外部中断须具有相同的抢占优先级
+ *       （不得互相抢占）。本模块依赖多线程后端（FreeRTOS / ThreadX / Linux），
+ *       不支持裸机（`LIBXR_SYSTEM=None`）；多实例须配置唯一的 `topic_name`。
  *       The instance and both `gpio_a`/`gpio_b` references must outlive the
- *       sampling thread and GPIO interrupts, and this instance owns both GPIO
- *       interrupt callbacks exclusively.
+ *       sampling thread and GPIO interrupts, this instance owns both GPIO
+ *       interrupt callbacks exclusively, and both edge interrupts must share
+ *       the same preemption priority (must not preempt each other). This module
+ *       requires a multi-threaded backend (FreeRTOS / ThreadX / Linux) and does
+ *       not support bare-metal (`LIBXR_SYSTEM=None`); each instance must use a
+ *       unique `topic_name`.
  */
 class Encoder
 {
@@ -103,9 +109,9 @@ class Encoder
         invert_direction_(param.invert_direction),
         data_topic_(LibXR::Topic::CreateTopic<Data>(ValidateTopicName(param.topic_name)))
   {
-    ASSERT(publish_period_ms_ > 0U);
-    ASSERT(std::isfinite(counts_per_rev_) && counts_per_rev_ > 0.0F);
-    ASSERT(param.task_stack_depth > 0U);
+    REQUIRE(publish_period_ms_ > 0U);
+    REQUIRE(std::isfinite(counts_per_rev_) && counts_per_rev_ > 0.0F);
+    REQUIRE(param.task_stack_depth > 0U);
 
     const LibXR::GPIO::Configuration config = {
         LibXR::GPIO::Direction::FALL_RISING_INTERRUPT, param.gpio_pull};
@@ -114,14 +120,21 @@ class Encoder
     const auto cfg_b = gpio_b_.SetConfig(config);
     REQUIRE(cfg_b == LibXR::ErrorCode::OK);
 
+    // Disable both interrupts before sampling the initial phase and registering
+    // callbacks so an already-enabled EXTI line cannot fire mid-initialization.
+    const auto dis_a = gpio_a_.DisableInterrupt();
+    REQUIRE(dis_a == LibXR::ErrorCode::OK);
+    const auto dis_b = gpio_b_.DisableInterrupt();
+    REQUIRE(dis_b == LibXR::ErrorCode::OK);
+
+    last_state_.store(ReadPhase(), std::memory_order_release);
+
     const auto cb_a =
         gpio_a_.RegisterCallback(LibXR::GPIO::Callback::Create(&Encoder::OnEdge, this));
     REQUIRE(cb_a == LibXR::ErrorCode::OK);
     const auto cb_b =
         gpio_b_.RegisterCallback(LibXR::GPIO::Callback::Create(&Encoder::OnEdge, this));
     REQUIRE(cb_b == LibXR::ErrorCode::OK);
-
-    last_state_.store(ReadPhase(), std::memory_order_relaxed);
 
     const auto irq_a = gpio_a_.EnableInterrupt();
     REQUIRE(irq_a == LibXR::ErrorCode::OK);
@@ -157,17 +170,23 @@ class Encoder
   }
 
   /**
-   * @brief 将累计计数清零并通知采样线程重置速度差分基准。
+   * @brief 原子清零累计计数并重置速度差分基准（无锁，支持多线程/ISR 并发调用）。
    *        Reset the cumulative count to zero and signal the sampling thread to
-   *        reset its speed-differentiation baseline.
+   *        reset its speed-differentiation baseline (lock-free; safe to call
+   *        concurrently from any thread or ISR).
+   * @note 不重置发布帧的 `sequence` 序号。
+   *       Does not reset the published frame `sequence` counter.
    */
   void Reset()
   {
-    // Advance the reset epoch around zeroing so the sampling thread skips
-    // speed differentiation across any concurrent reset without locking.
-    reset_epoch_.fetch_add(1U, std::memory_order_acq_rel);
+    // Bracket zeroing with active_resets_ and reset_epoch_ so the sampling
+    // thread never pairs a pre-reset count with a post-reset epoch or
+    // differentiates across a concurrent reset.
+    active_resets_.fetch_add(1U, std::memory_order_acq_rel);
+    std::atomic_thread_fence(std::memory_order_release);
     count_.store(0U, std::memory_order_release);
     reset_epoch_.fetch_add(1U, std::memory_order_release);
+    active_resets_.fetch_sub(1U, std::memory_order_release);
   }
 
   /**
@@ -217,8 +236,7 @@ class Encoder
       return data;
     }
 
-    constexpr double TWO_PI = 2.0 * 3.14159265358979323846;
-    const double radians_per_count = TWO_PI / static_cast<double>(counts_per_rev);
+    const double radians_per_count = LibXR::TWO_PI / static_cast<double>(counts_per_rev);
     data.angle_rad = static_cast<double>(current_count) * radians_per_count;
 
     if (has_previous && std::isfinite(dt_seconds) && dt_seconds > 0.0F)
@@ -244,7 +262,8 @@ class Encoder
  private:
   static const char* ValidateTopicName(const char* topic_name)
   {
-    ASSERT(topic_name != nullptr && topic_name[0] != '\0');
+    REQUIRE(topic_name != nullptr && topic_name[0] != '\0');
+    REQUIRE(LibXR::Topic::Find(topic_name) == nullptr);
     return topic_name;
   }
 
@@ -273,12 +292,32 @@ class Encoder
 
   void SampleAndPublish()
   {
-    const uint32_t epoch_before = reset_epoch_.load(std::memory_order_acquire);
-    const LibXR::MicrosecondTimestamp now_us = LibXR::Timebase::GetMicroseconds();
-    const int32_t count = GetCount();
-    const uint32_t epoch_after = reset_epoch_.load(std::memory_order_acquire);
+    constexpr uint32_t MAX_SAMPLE_RETRIES = 4U;
 
-    if (epoch_before != observed_reset_epoch_ || epoch_after != epoch_before)
+    LibXR::MicrosecondTimestamp now_us{};
+    int32_t count = 0;
+    uint32_t epoch_before = 0U;
+    uint32_t epoch_after = 0U;
+    bool clean_sample = false;
+
+    for (uint32_t attempt = 0U; attempt < MAX_SAMPLE_RETRIES; ++attempt)
+    {
+      epoch_before = reset_epoch_.load(std::memory_order_acquire);
+      const uint32_t active_before = active_resets_.load(std::memory_order_acquire);
+      now_us = LibXR::Timebase::GetMicroseconds();
+      count = GetCount();
+      std::atomic_thread_fence(std::memory_order_acquire);
+      const uint32_t active_after = active_resets_.load(std::memory_order_relaxed);
+      epoch_after = reset_epoch_.load(std::memory_order_relaxed);
+
+      if (active_before == 0U && active_after == 0U && epoch_before == epoch_after)
+      {
+        clean_sample = true;
+        break;
+      }
+    }
+
+    if (!clean_sample || epoch_before != observed_reset_epoch_)
     {
       has_previous_ = false;
       previous_count_ = 0;
@@ -294,9 +333,17 @@ class Encoder
     Data data = ComputeData(count, previous_count_, has_previous_, dt_seconds,
                             counts_per_rev_, sample_time_ms, sequence_++);
 
-    previous_count_ = count;
-    last_sample_time_ = now_us;
-    has_previous_ = true;
+    if (clean_sample)
+    {
+      previous_count_ = count;
+      last_sample_time_ = now_us;
+      has_previous_ = true;
+    }
+    else
+    {
+      has_previous_ = false;
+    }
+
     data_topic_.Publish(data);
   }
 
@@ -318,6 +365,7 @@ class Encoder
 
   std::atomic<uint32_t> count_{0U};
   std::atomic<uint32_t> last_state_{0U};
+  std::atomic<uint32_t> active_resets_{0U};
   std::atomic<uint32_t> reset_epoch_{0U};
 
   LibXR::Topic data_topic_;
