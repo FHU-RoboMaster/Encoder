@@ -2,128 +2,329 @@
 
 // clang-format off
 /* === MODULE MANIFEST V2 ===
-module_description: Thread-owned four-wheel quadrature encoder sampler with Topic publishing
-constructor_args:
-  - topic_name: "encoder"
-  - publish_period_ms: 5
-  - counts_per_rev: 1050.0
-  - task_stack_depth: 768
-  - thread_priority: LibXR::Thread::Priority::HIGH
-template_args: []
-required_hardware:
-  - encoder_fl_a
-  - encoder_fl_b
-  - encoder_fr_a
-  - encoder_fr_b
-  - encoder_bl_a
-  - encoder_bl_b
-  - encoder_br_a
-  - encoder_br_b
+module_description: 单电机正交编码器采集模块：通过两路 GPIO 四倍频解码并通过 Topic 发布电机数据 / Single-motor quadrature encoder module with dual-GPIO 4x decoding and Topic publishing
 depends: []
 === END MANIFEST === */
 // clang-format on
 
-#include <array>
 #include <atomic>
+#include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <optional>
+#include <limits>
 
-#include "app_framework.hpp"
 #include "gpio.hpp"
+#include "libxr_assert.hpp"
+#include "libxr_def.hpp"
 #include "message.hpp"
 #include "thread.hpp"
 #include "timebase.hpp"
 
-namespace Module
-{
-
-class QuadratureDecoder
-{
- public:
-  QuadratureDecoder(LibXR::GPIO& a, LibXR::GPIO& b);
-
-  QuadratureDecoder(const QuadratureDecoder&) = delete;
-  QuadratureDecoder(QuadratureDecoder&&) = delete;
-  QuadratureDecoder& operator=(const QuadratureDecoder&) = delete;
-  QuadratureDecoder& operator=(QuadratureDecoder&&) = delete;
-
-  void Init();
-  [[nodiscard]] int32_t GetCount() const;
-  void ResetCount();
-
- private:
-  uint8_t ReadPhase();
-  static void OnEdge(bool in_isr, QuadratureDecoder* self);
-
-  static constexpr int8_t kTransitionTable[16] = {
-      0, +1, -1, 0, -1, 0, 0, +1, +1, 0, 0, -1, 0, -1, +1, 0};
-
-  LibXR::GPIO& a_;
-  LibXR::GPIO& b_;
-  std::atomic<uint32_t> count_{0U};
-  uint8_t last_state_ = 0U;
-};
-
-}  // namespace Module
-
-class Encoder : public LibXR::Application
+/**
+ * @brief 单电机正交编码器采集模块，通过两路 GPIO 双沿中断完成四倍频解码，
+ *        并在独立线程中周期计算位置与角速度后通过 Topic 发布。
+ *        Single-motor quadrature encoder module that performs 4x decoding via
+ *        dual-GPIO edge interrupts and publishes angle and angular speed on a
+ *        Topic from a dedicated sampling thread.
+ * @note 实例以及传入的 `gpio_a`、`gpio_b` 必须在采样线程和中断运行期间保持有效，
+ *       且两路 GPIO 中断回调由本实例独占。
+ *       The instance and both `gpio_a`/`gpio_b` references must outlive the
+ *       sampling thread and GPIO interrupts, and this instance owns both GPIO
+ *       interrupt callbacks exclusively.
+ */
+class Encoder
 {
  public:
-  enum MotorId : size_t
+  /**
+   * @brief Topic 发布的单电机编码器数据。
+   *        Single-motor encoder data published on the Topic.
+   */
+  struct Data
   {
-    kFrontLeft = 0U,
-    kFrontRight,
-    kBackLeft,
-    kBackRight,
-    kMotorCount
+    int32_t count = 0;             ///< 累计有符号四倍频计数
+                                   ///< Cumulative signed 4x quadrature count
+    double angle_rad = 0.0;        ///< 累计输出轴角度（弧度）
+                                   ///< Cumulative output-shaft angle in radians
+    float speed_rad_s = 0.0F;      ///< 平均角速度（弧度/秒）
+                                   ///< Average angular speed in rad/s
+    uint32_t sample_time_ms = 0U;  ///< 采样时刻（毫秒）
+                                   ///< Monotonic sample timestamp in milliseconds
+    uint32_t sequence = 0U;        ///< 单调递增帧序号
+                                   ///< Monotonically increasing frame sequence
   };
 
-  struct MotorData
+  /// 电机数据载荷别名 / Alias for the motor data payload
+  using MotorData = Data;
+
+  /**
+   * @brief 模块配置参数。
+   *        Module configuration parameters.
+   */
+  struct Param
   {
-    std::array<int32_t, kMotorCount> count{};
-    std::array<double, kMotorCount> angle_rad{};
-    std::array<float, kMotorCount> speed_rad_s{};
-    uint32_t sample_time_ms = 0U;
-    uint32_t sequence = 0U;
+    const char* topic_name;                   ///< 发布的 Topic 名称
+                                              ///< Published Topic name
+    uint32_t publish_period_ms;               ///< 采样发布周期（毫秒）
+                                              ///< Sampling and publish period (ms)
+    float counts_per_rev;                     ///< 输出轴每转四倍频计数
+                                              ///< 4x counts per output-shaft revolution
+    uint32_t task_stack_depth;                ///< 采样线程栈深（字节）
+                                              ///< Sampling thread stack depth (bytes)
+    LibXR::Thread::Priority thread_priority;  ///< 采样线程优先级
+                                              ///< Sampling thread priority
+    LibXR::GPIO::Pull gpio_pull;              ///< 编码器引脚上下拉配置
+                                              ///< Pull mode for encoder GPIO pins
+    bool invert_direction;                    ///< 是否反转计数与速度方向
+                                              ///< Whether to invert count and speed sign
   };
 
-  using Sample = MotorData;
+  /**
+   * @brief 配置两路正交编码器 GPIO 中断，创建 Topic 并启动采样发布线程。
+   *        Configure dual quadrature encoder GPIO interrupts, create the Topic,
+   *        and start the sampling thread.
+   * @param gpio_a 编码器 A 相 GPIO / Encoder channel A GPIO.
+   * @param gpio_b 编码器 B 相 GPIO / Encoder channel B GPIO.
+   * @param param Topic、采样周期、每转计数、线程与引脚配置 / Topic, period,
+   *              counts per revolution, thread, and GPIO configuration.
+   */
+  Encoder(LibXR::GPIO& gpio_a, LibXR::GPIO& gpio_b,
+          const Param& param = {.topic_name = "encoder",
+                                .publish_period_ms = 5,
+                                .counts_per_rev = 1050.0F,
+                                .task_stack_depth = 768,
+                                .thread_priority = LibXR::Thread::Priority::HIGH,
+                                .gpio_pull = LibXR::GPIO::Pull::UP,
+                                .invert_direction = false})
+      : gpio_a_(gpio_a),
+        gpio_b_(gpio_b),
+        publish_period_ms_(param.publish_period_ms),
+        counts_per_rev_(param.counts_per_rev),
+        invert_direction_(param.invert_direction),
+        data_topic_(LibXR::Topic::CreateTopic<Data>(ValidateTopicName(param.topic_name)))
+  {
+    ASSERT(publish_period_ms_ > 0U);
+    ASSERT(std::isfinite(counts_per_rev_) && counts_per_rev_ > 0.0F);
+    ASSERT(param.task_stack_depth > 0U);
 
-  Encoder(LibXR::HardwareContainer& hw, LibXR::ApplicationManager& app,
-          const char* topic_name, uint32_t publish_period_ms,
-          float counts_per_rev, size_t task_stack_depth,
-          LibXR::Thread::Priority thread_priority);
+    const LibXR::GPIO::Configuration config = {
+        LibXR::GPIO::Direction::FALL_RISING_INTERRUPT, param.gpio_pull};
+    const auto cfg_a = gpio_a_.SetConfig(config);
+    REQUIRE(cfg_a == LibXR::ErrorCode::OK);
+    const auto cfg_b = gpio_b_.SetConfig(config);
+    REQUIRE(cfg_b == LibXR::ErrorCode::OK);
+
+    const auto cb_a =
+        gpio_a_.RegisterCallback(LibXR::GPIO::Callback::Create(&Encoder::OnEdge, this));
+    REQUIRE(cb_a == LibXR::ErrorCode::OK);
+    const auto cb_b =
+        gpio_b_.RegisterCallback(LibXR::GPIO::Callback::Create(&Encoder::OnEdge, this));
+    REQUIRE(cb_b == LibXR::ErrorCode::OK);
+
+    last_state_.store(ReadPhase(), std::memory_order_relaxed);
+
+    const auto irq_a = gpio_a_.EnableInterrupt();
+    REQUIRE(irq_a == LibXR::ErrorCode::OK);
+    const auto irq_b = gpio_b_.EnableInterrupt();
+    REQUIRE(irq_b == LibXR::ErrorCode::OK);
+
+    thread_.Create(this, ThreadFunc, param.topic_name, param.task_stack_depth,
+                   param.thread_priority);
+  }
 
   Encoder(const Encoder&) = delete;
   Encoder(Encoder&&) = delete;
   Encoder& operator=(const Encoder&) = delete;
   Encoder& operator=(Encoder&&) = delete;
 
-  LibXR::Topic& DataTopic();
-  LibXR::Topic& SampleTopic() { return data_topic_; }
-  [[nodiscard]] const MotorData& LatestData() const { return latest_data_; }
-  void ResetAll();
-  void OnMonitor() override {}
+  /**
+   * @brief 获取本模块发布数据的 Topic 引用。
+   *        Get the Topic published by this module.
+   * @return 电机编码器数据 Topic 引用 / Reference to the encoder data Topic.
+   */
+  LibXR::Topic& DataTopic() { return data_topic_; }
+
+  /**
+   * @brief 原子读取当前累计有符号四倍频计数（可在任意线程或中断中调用）。
+   *        Atomically read the current cumulative signed 4x quadrature count
+   *        (safe from any thread or ISR).
+   * @return 当前有符号计数值 / Current signed count value.
+   */
+  [[nodiscard]] int32_t GetCount() const
+  {
+    const uint32_t modular_count = count_.load(std::memory_order_relaxed);
+    return std::bit_cast<int32_t>(modular_count);
+  }
+
+  /**
+   * @brief 将累计计数清零并通知采样线程重置速度差分基准。
+   *        Reset the cumulative count to zero and signal the sampling thread to
+   *        reset its speed-differentiation baseline.
+   */
+  void Reset()
+  {
+    // Advance the reset epoch around zeroing so the sampling thread skips
+    // speed differentiation across any concurrent reset without locking.
+    reset_epoch_.fetch_add(1U, std::memory_order_acq_rel);
+    count_.store(0U, std::memory_order_release);
+    reset_epoch_.fetch_add(1U, std::memory_order_release);
+  }
+
+  /**
+   * @brief 根据前后两拍 AB 相状态计算单步四倍频增量。
+   *        Decode one 4x quadrature step from the previous and current AB phases.
+   * @param prev_state 上一拍相位 `(A << 1) | B` / Previous phase `(A << 1) | B`.
+   * @param new_state 当前拍相位 `(A << 1) | B` / Current phase `(A << 1) | B`.
+   * @param invert_direction 是否反转方向 / Whether to invert the direction sign.
+   * @return `-1`、`0` 或 `+1` / `-1`, `0`, or `+1`.
+   */
+  static constexpr int8_t DecodeTransition(uint8_t prev_state, uint8_t new_state,
+                                           bool invert_direction = false)
+  {
+    constexpr int8_t TRANSITION_TABLE[16] = {0,  +1, -1, 0,  -1, 0,  0,  +1,
+                                             +1, 0,  0,  -1, 0,  -1, +1, 0};
+    const uint8_t index =
+        static_cast<uint8_t>(((prev_state & 0x03U) << 2U) | (new_state & 0x03U));
+    const int8_t step = TRANSITION_TABLE[index];
+    return invert_direction ? static_cast<int8_t>(-step) : step;
+  }
+
+  /**
+   * @brief 由累计计数与时间间隔计算一帧电机角度与角速度数据（可脱离硬件测试）。
+   *        Compute one frame of shaft angle and angular speed from encoder counts
+   *        and elapsed time (usable for hardware-free testing).
+   * @param current_count 当前累计有符号计数 / Current cumulative signed count.
+   * @param previous_count 上一帧累计有符号计数 / Previous cumulative signed count.
+   * @param has_previous 是否存在有效的上一帧基准 / Whether previous_count is valid.
+   * @param dt_seconds 与上一帧之间的时间间隔（秒） / Elapsed time since previous sample
+   * (s).
+   * @param counts_per_rev 输出轴每转四倍频计数 / 4x counts per output-shaft revolution.
+   * @param sample_time_ms 采样时刻（毫秒） / Sample timestamp in milliseconds.
+   * @param sequence 帧序号 / Frame sequence number.
+   * @return 计算得到的电机编码器数据 / Computed encoder data frame.
+   */
+  static Data ComputeData(int32_t current_count, int32_t previous_count,
+                          bool has_previous, float dt_seconds, float counts_per_rev,
+                          uint32_t sample_time_ms, uint32_t sequence)
+  {
+    Data data{};
+    data.count = current_count;
+    data.sample_time_ms = sample_time_ms;
+    data.sequence = sequence;
+
+    if (!std::isfinite(counts_per_rev) || counts_per_rev <= 0.0F)
+    {
+      return data;
+    }
+
+    constexpr double TWO_PI = 2.0 * 3.14159265358979323846;
+    const double radians_per_count = TWO_PI / static_cast<double>(counts_per_rev);
+    data.angle_rad = static_cast<double>(current_count) * radians_per_count;
+
+    if (has_previous && std::isfinite(dt_seconds) && dt_seconds > 0.0F)
+    {
+      // Unsigned subtraction preserves the modular delta when the 32-bit counter wraps.
+      // Map the modular result back to the signed range so reverse motion stays
+      // negative across both INT32_MIN and INT32_MAX boundaries.
+      const uint32_t modular_delta =
+          static_cast<uint32_t>(current_count) - static_cast<uint32_t>(previous_count);
+      const int64_t count_delta =
+          modular_delta <= static_cast<uint32_t>(std::numeric_limits<int32_t>::max())
+              ? static_cast<int64_t>(modular_delta)
+              : static_cast<int64_t>(modular_delta) - (INT64_C(1) << 32);
+
+      data.speed_rad_s =
+          static_cast<float>(static_cast<double>(count_delta) * radians_per_count /
+                             static_cast<double>(dt_seconds));
+    }
+
+    return data;
+  }
 
  private:
-  static constexpr uint32_t kWorkerPeriodMs = 5U;
-  using WheelCounts = std::array<int32_t, kMotorCount>;
+  static const char* ValidateTopicName(const char* topic_name)
+  {
+    ASSERT(topic_name != nullptr && topic_name[0] != '\0');
+    return topic_name;
+  }
 
-  static const char* ValidateTopicName(const char* topic_name);
-  static void ThreadFunc(Encoder* self);
+  uint32_t ReadPhase()
+  {
+    const uint32_t a = gpio_a_.Read() ? 1U : 0U;
+    const uint32_t b = gpio_b_.Read() ? 1U : 0U;
+    return (a << 1U) | b;
+  }
 
-  [[nodiscard]] WheelCounts ReadCounts() const;
-  void PublishIfDue();
+  static void OnEdge(bool in_isr, Encoder* self)
+  {
+    UNUSED(in_isr);
+    const uint32_t new_state = self->ReadPhase();
+    const uint32_t prev_state =
+        self->last_state_.exchange(new_state, std::memory_order_relaxed);
+    const int8_t step =
+        DecodeTransition(static_cast<uint8_t>(prev_state),
+                         static_cast<uint8_t>(new_state), self->invert_direction_);
+    if (step != 0)
+    {
+      self->count_.fetch_add(static_cast<uint32_t>(static_cast<int32_t>(step)),
+                             std::memory_order_relaxed);
+    }
+  }
 
-  std::array<Module::QuadratureDecoder, kMotorCount> decoders_;
-  float counts_per_rev_ = 0.0F;
+  void SampleAndPublish()
+  {
+    const uint32_t epoch_before = reset_epoch_.load(std::memory_order_acquire);
+    const LibXR::MicrosecondTimestamp now_us = LibXR::Timebase::GetMicroseconds();
+    const int32_t count = GetCount();
+    const uint32_t epoch_after = reset_epoch_.load(std::memory_order_acquire);
+
+    if (epoch_before != observed_reset_epoch_ || epoch_after != epoch_before)
+    {
+      has_previous_ = false;
+      previous_count_ = 0;
+      last_sample_time_ = {};
+      observed_reset_epoch_ = epoch_after;
+    }
+
+    const float dt_seconds =
+        has_previous_ ? (now_us - last_sample_time_).ToSecondf() : 0.0F;
+    const uint32_t sample_time_ms =
+        static_cast<uint32_t>(static_cast<uint64_t>(now_us) / 1000ULL);
+
+    Data data = ComputeData(count, previous_count_, has_previous_, dt_seconds,
+                            counts_per_rev_, sample_time_ms, sequence_++);
+
+    previous_count_ = count;
+    last_sample_time_ = now_us;
+    has_previous_ = true;
+    data_topic_.Publish(data);
+  }
+
+  static void ThreadFunc(Encoder* self)
+  {
+    LibXR::MillisecondTimestamp wakeup = LibXR::Thread::GetTime();
+    while (true)
+    {
+      self->SampleAndPublish();
+      LibXR::Thread::SleepUntil(wakeup, self->publish_period_ms_);
+    }
+  }
+
+  LibXR::GPIO& gpio_a_;
+  LibXR::GPIO& gpio_b_;
   uint32_t publish_period_ms_ = 5U;
+  float counts_per_rev_ = 1050.0F;
+  bool invert_direction_ = false;
+
+  std::atomic<uint32_t> count_{0U};
+  std::atomic<uint32_t> last_state_{0U};
+  std::atomic<uint32_t> reset_epoch_{0U};
+
   LibXR::Topic data_topic_;
-  std::optional<WheelCounts> previous_counts_;
+  int32_t previous_count_ = 0;
   LibXR::MicrosecondTimestamp last_sample_time_{};
-  MotorData latest_data_{};
+  uint32_t observed_reset_epoch_ = 0U;
   uint32_t sequence_ = 0U;
-  bool has_published_ = false;
+  bool has_previous_ = false;
   LibXR::Thread thread_;
 };
